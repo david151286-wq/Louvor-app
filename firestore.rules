@@ -1,0 +1,121 @@
+rules_version = '2';
+
+// Cole este conteúdo na aba "Regras" do Firestore, no console do Firebase.
+//
+// Como funciona: para entrar no app a pessoa usa a conta Google dela. O app
+// guarda a lista de quem pode entrar em ministries/pipq/allowed/<email>.
+// Quem não estiver nessa lista não consegue ler nem escrever nada — mesmo
+// sabendo o endereço do app ou o id do projeto.
+//
+// O primeiro administrador se cadastra pelo próprio app, na tela de
+// primeiro acesso (veja SETUP-FIREBASE.md, passo 8). Essa tela funciona uma
+// única vez: a trava em ministries/<id>/meta/setup só pode ser criada
+// enquanto ainda não existe. Depois disso, administrador só o que já é
+// administrador cria.
+//
+// Os dados (escalas, músicas, avisos...) são liberados por coleção, de
+// propósito: assim a lista de acesso não cai na regra geral e ninguém
+// consegue se promover a administrador sozinho.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function myEmail() {
+      return signedIn() ? request.auth.token.email.lower() : '';
+    }
+
+    function isAllowed(ministryId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/ministries/$(ministryId)/allowed/$(myEmail()));
+    }
+
+    function isAdmin(ministryId) {
+      return isAllowed(ministryId)
+        && get(/databases/$(database)/documents/ministries/$(ministryId)/allowed/$(myEmail())).data.admin == true;
+    }
+
+    // Trava do primeiro acesso: existe só depois que o administrador se
+    // cadastrou pelo app.
+    function setupLock(ministryId) {
+      return /databases/$(database)/documents/ministries/$(ministryId)/meta/setup;
+    }
+
+    // Cadastro do primeiro administrador: a pessoa cria a trava e o próprio
+    // registro na lista, na mesma gravação, e só se a trava ainda não existir.
+    function firstAdminSetup(ministryId, email) {
+      return signedIn()
+        && email == myEmail()
+        && request.resource.data.admin == true
+        && request.resource.data.email == myEmail()
+        && getAfter(setupLock(ministryId)).data.adminUid == request.auth.uid;
+    }
+
+    match /ministries/{ministryId} {
+      allow read: if isAllowed(ministryId);
+      allow write: if isAdmin(ministryId);
+
+      // Lista de quem pode entrar: cada pessoa lê apenas o próprio registro
+      // (para o app saber se está liberada); o administrador lê e edita todos.
+      match /allowed/{email} {
+        allow read: if signedIn() && (email == myEmail() || isAdmin(ministryId));
+        allow create: if isAdmin(ministryId) || firstAdminSetup(ministryId, email);
+        allow update, delete: if isAdmin(ministryId);
+      }
+
+      // Trava do primeiro acesso. Enquanto ela não existe, o app mostra a
+      // tela para o administrador se cadastrar. Criada uma vez, não muda mais
+      // (para refazer, apague este documento no console do Firestore).
+      match /meta/{metaId} {
+        allow read: if signedIn();
+        allow create: if metaId == 'setup'
+          && signedIn()
+          && !exists(setupLock(ministryId))
+          && request.resource.data.adminUid == request.auth.uid
+          && request.resource.data.email == myEmail();
+        allow update, delete: if false;
+      }
+
+      match /songs/{songId} {
+        allow read, write: if isAllowed(ministryId);
+      }
+
+      match /members/{memberId} {
+        allow read, write: if isAllowed(ministryId);
+      }
+
+      match /notices/{noticeId} {
+        allow read, write: if isAllowed(ministryId);
+      }
+
+      match /schedules/{scheduleId} {
+        allow read, write: if isAllowed(ministryId);
+      }
+
+      // Presença: cada um confirma e desmarca só a própria presença.
+      match /presence/{presenceId} {
+        allow read: if isAllowed(ministryId);
+        allow delete: if isAllowed(ministryId);
+        allow create, update: if isAllowed(ministryId)
+          && request.resource.data.uid == request.auth.uid;
+      }
+
+      // Conversas de cada culto.
+      match /services/{serviceId}/{document=**} {
+        allow read, write: if isAllowed(ministryId);
+      }
+    }
+
+    // Perfil de cada aparelho (nome escolhido): só o próprio dono.
+    match /users/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
